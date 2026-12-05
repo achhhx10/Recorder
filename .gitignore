@@ -1,0 +1,7 @@
+sessions/
+*.jsonl
+*.png
+serve.log
+
+__pycache__/
+*.pyc

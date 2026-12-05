@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="fr"><head><meta charset="utf-8"><title>Page de test navrec</title>
+<style>body{font:14px/1.5 -apple-system,sans-serif;margin:40px;max-width:640px}
+label{display:block;margin:12px 0 4px;font-weight:600}input,select{width:100%;padding:8px;font-size:14px}
+fieldset{margin:20px 0;padding:12px}</style></head>
+<body>
+<h2>Ajouter votre CV *</h2>
+<div><input type="file" id="cv"></div>
+<h2>Vos coordonnées</h2>
+<label for="name">Prénom *</label><input id="name" name="firstname">
+<label for="phone">Numéro de téléphone *</label><input id="phone" name="phone" value="+41">
+<fieldset><legend>Civilité</legend>
+  <button type="button" aria-pressed="false" value="male">Monsieur</button>
+  <button type="button" aria-pressed="false" value="female">Madame</button>
+</fieldset>
+<label for="country">Pays de résidence</label>
+<select id="country"><option>Suisse</option><option>France</option></select>
+<label for="password">Mot de passe</label><input id="password" type="password" autocomplete="current-password">
+<label for="otp">Code de vérification</label><input id="otp" name="verificationCode">
+</body></html>

@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# navrec — enregistreur de navigation (Chrome + CDP).
+#
+#   ./navrec start [session] [url]   lance Chrome et le démon supervisé
+#   ./navrec status [session]        état de la session (+ alerte si le démon est mort)
+#   ./navrec health [session]        témoin de vie du démon (JSON, code 1 si inactif)
+#   ./navrec open <url>              ouvrir une URL (onglet de la session courante)
+#   ./navrec tabs [session]          onglets suivis (identifiant, URL, titre)
+#   ./navrec notes [session]         consignes enregistrées (Alt+N / Alt+E)
+#   ./navrec shots [session]         liste des captures
+#   ./navrec stop [session]          arrêter le démon (Chrome reste ouvert)
+#   ./navrec close [session]         fermer l'instance Chrome de travail
+#   ./navrec cmd '<json>'            commande brute au démon
+#
+# Variables :
+#   NAVREC_SESSION   session par défaut (sinon sessions/.current)
+#   NAVREC_PROFILE   profil Chrome (défaut ~/chrome-apply)
+#   NAVREC_PORT      port CDP (défaut 9222)
+#   NAVREC_PYTHON    interpréteur avec playwright (détecté sinon)
+#   NAVREC_SHOTS     smart (défaut) | all | off — captures automatiques
+#
+# Trace : sessions/<session>/ (données personnelles : ne pas diffuser).
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROFILE="${NAVREC_PROFILE:-$HOME/chrome-apply}"
+PORT="${NAVREC_PORT:-9222}"
+CMD="${1:-help}"
+SESSIONS="$DIR/sessions"
+
+pick_python() {
+  if [[ -n "${NAVREC_PYTHON:-}" ]]; then echo "$NAVREC_PYTHON"; return; fi
+  local candidates=(
+    "$HOME/Desktop/auto_job/.venv/bin/python"
+    "$HOME/Desktop/auto-job/.venv/bin/python"
+    "$HOME/Desktop/Projets/auto_job/.venv/bin/python"
+    "$(command -v python3 || true)"
+  )
+  for candidate in "${candidates[@]}"; do
+    [[ -n "$candidate" && -x "$candidate" ]] || continue
+    if "$candidate" -c "import playwright" >/dev/null 2>&1; then
+      echo "$candidate"; return
+    fi
+  done
+  echo ""
+}
+
+PY="$(pick_python)"
+if [[ -z "$PY" ]]; then
+  echo "[navrec] playwright introuvable. Installez-le :" >&2
+  echo "  python3 -m pip install playwright && python3 -m playwright install chromium" >&2
+  echo "  ou pointez NAVREC_PYTHON vers un interpréteur qui l'a." >&2
+  exit 1
+fi
+
+current_session() {
+  if [[ -n "${NAVREC_SESSION:-}" ]]; then echo "$NAVREC_SESSION"; return; fi
+  if [[ -f "$SESSIONS/.current" ]]; then cat "$SESSIONS/.current"; return; fi
+  echo demo
+}
+
+check_name() {
+  if ! [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "[navrec] nom de session invalide : '$1' (autorisé : A-Z a-z 0-9 . _ -)" >&2
+    exit 2
+  fi
+}
+
+# Session : argument 2 pour les commandes qui en prennent une, sinon la
+# session courante. `open`, `snapshot` et `cmd` n'en prennent pas (leur $2 est
+# l'URL ou le JSON) — c'est ce qui avait créé un dossier `sessions/https:/…`.
+case "$CMD" in
+  start|status|health|tabs|notes|shots|stop|close|__watch)
+    SESSION="${2:-$(current_session)}" ;;
+  *)
+    SESSION="$(current_session)" ;;
+esac
+check_name "$SESSION"
+BASE="$SESSIONS/$SESSION"
+
+navrec() { NAVREC_BASE="$BASE" "$PY" "$DIR/navrec.py" "$@"; }
+
+chrome_pids() { pgrep -f -- "--remote-debugging-port=$PORT" 2>/dev/null || true; }
+
+kill_pids() {
+  local p
+  for p in $1; do
+    [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+  done
+}
+
+health_line() {
+  local out rc=0
+  out="$(NAVREC_BASE="$BASE" "$PY" "$DIR/navrec.py" health 2>/dev/null)" || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    echo "[navrec] enregistrement ACTIF — $(echo "$out" | tr -d '\n' | sed 's/  */ /g')"
+    return 0
+  fi
+  if echo "$out" | grep -q '"state": "stopped"'; then
+    echo "[navrec] démon arrêté (arrêt normal, dernier seq $(echo "$out" | grep -o '"seq": [0-9]*' | grep -o '[0-9]*'))"
+    return 1
+  fi
+  echo "[navrec] ⚠  DÉMON INACTIF : RIEN N'EST ENREGISTRÉ dans $BASE" >&2
+  echo "$out" | sed 's/^/           /' >&2
+  return 1
+}
+
+#: Refuse de démarrer si une session enregistre déjà : `start` tue Chrome et
+#: tous les démons, ce qui détruirait un enregistrement en cours.
+any_live_session() {
+  local d
+  for d in "$SESSIONS"/*/; do
+    [[ -f "$d/daemon.json" ]] || continue
+    if NAVREC_BASE="${d%/}" "$PY" "$DIR/navrec.py" health >/dev/null 2>&1; then
+      basename "${d%/}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+notify() {
+  osascript -e "display notification \"$2\" with title \"$1\"" >/dev/null 2>&1 || true
+}
+
+# Garde-fou **externe** : si le processus Python meurt (kill -9, OOM, crash de
+# l'interpréteur), le superviseur interne ne peut rien faire. Cette boucle le
+# relance et prévient l'utilisateur.
+watch_loop() {
+  local base="$1" fails=0 code
+  while :; do
+    [[ -f "$base/.stop" ]] && break
+    if NAVREC_BASE="$base" "$PY" "$DIR/navrec.py" supervise; then
+      code=0
+    else
+      code=$?
+    fi
+    [[ -f "$base/.stop" ]] && break
+    # Code 0 sans sentinelle = arrêt propre demandé (commande ou signal).
+    [[ $code -eq 0 ]] && break
+    fails=$((fails + 1))
+    [[ $fails -le 3 ]] && notify "navrec — enregistreur relancé" \
+      "Arrêt inattendu (code $code). Reprise automatique."
+    echo "[$(date +%H:%M:%S)] veille: processus terminé (code $code), relance #$fails"
+    if [[ $fails -lt 5 ]]; then sleep $((fails * 2)); else sleep 10; fi
+  done
+  echo "[$(date +%H:%M:%S)] veille: arrêt définitif"
+}
+
+case "$CMD" in
+  __watch)
+    SESSION="${2:?session}"
+    BASE="$SESSIONS/$SESSION"
+    watch_loop "$BASE"
+    ;;
+  start)
+    SESSION="${2:-$(current_session)}"
+    check_name "$SESSION"
+    BASE="$SESSIONS/$SESSION"
+    URL="${3:-about:blank}"
+    if [[ "${NAVREC_FORCE:-}" != "1" ]]; then
+      if running="$(any_live_session)"; then
+        echo "[navrec] une session enregistre déjà : $running" >&2
+        echo "[navrec] 'start' tuerait Chrome et ce démon. Utilisez NAVREC_FORCE=1 pour forcer." >&2
+        exit 3
+      fi
+    fi
+    mkdir -p "$BASE"
+    rm -f "$BASE/.stop"
+    kill_pids "$(chrome_pids)"
+    pkill -f "$DIR/navrec.py" 2>/dev/null || true
+    sleep 1
+    open -na "Google Chrome" --args \
+      --remote-debugging-port="$PORT" \
+      --user-data-dir="$PROFILE" \
+      --no-first-run --no-default-browser-check "$URL"
+    for _ in $(seq 1 40); do
+      curl -sf "http://127.0.0.1:$PORT/json/version" >/dev/null && break
+      sleep 0.5
+    done
+    if ! curl -sf "http://127.0.0.1:$PORT/json/version" >/dev/null; then
+      echo "[navrec] Chrome n'expose pas CDP sur $PORT" >&2
+      exit 1
+    fi
+    # Deux étages : la veille externe relance le processus Python s'il meurt,
+    # le superviseur interne se rattache au CDP si la connexion tombe.
+    nohup "$DIR/navrec" __watch "$SESSION" > "$BASE/serve.log" 2>&1 &
+    echo $! > "$BASE/supervisor.pid"
+    echo "$SESSION" > "$SESSIONS/.current"
+    for _ in $(seq 1 40); do
+      grep -q "enregistreur posé" "$BASE/serve.log" 2>/dev/null && break
+      sleep 0.5
+    done
+    sed 's/^/[navrec] /' "$BASE/serve.log" 2>/dev/null || true
+    echo "[navrec] session : $BASE"
+    health_line || true
+    echo "[navrec] Alt+N consigne de champ · Alt+E consigne d'étape · Alt+S capture pleine page"
+    echo "[navrec] laissez ce terminal fermé : le démon est supervisé et redémarre seul"
+    ;;
+  status)
+    health_line || true
+    navrec cmd '{"op":"status"}'
+    ;;
+  health)
+    health_line
+    ;;
+  tabs)
+    navrec cmd '{"op":"tabs"}'
+    ;;
+  open)
+    [[ -n "${2:-}" ]] || { echo "usage: navrec open <url>" >&2; exit 2; }
+    SESSION="$(current_session)"; check_name "$SESSION"; BASE="$SESSIONS/$SESSION"
+    navrec cmd "$(printf '{"op":"open","url":"%s"}' "$2")"
+    ;;
+  snapshot)
+    SESSION="$(current_session)"; check_name "$SESSION"; BASE="$SESSIONS/$SESSION"
+    navrec cmd '{"op":"snapshot"}'
+    ;;
+  cmd)
+    [[ -n "${2:-}" ]] || { echo "usage: navrec cmd '<json>'" >&2; exit 2; }
+    SESSION="$(current_session)"; check_name "$SESSION"; BASE="$SESSIONS/$SESSION"
+    navrec cmd "$2"
+    ;;
+  notes)
+    if [[ -f "$BASE/notes.jsonl" ]]; then
+      "$PY" - "$BASE/notes.jsonl" <<'PY'
+import json, sys, pathlib
+for line in pathlib.Path(sys.argv[1]).read_text().split("\n"):
+    if not line.strip():
+        continue
+    n = json.loads(line)
+    t = n.get("target") or {}
+    print(f"- [{n.get('kind')}] {t.get('field') or '—'} | {t.get('label') or ''} | {n.get('text') or ''}")
+PY
+    else
+      echo "[navrec] aucune consigne dans $BASE"
+    fi
+    ;;
+  shots)
+    ls -1 "$BASE/shots" 2>/dev/null | sed "s|^|$BASE/shots/|" || echo "[navrec] aucune capture"
+    ;;
+  reload)
+    # Relance le démon SANS toucher à Chrome (utile après une mise à jour).
+    SESSION="${2:-$(current_session)}"; check_name "$SESSION"; BASE="$SESSIONS/$SESSION"
+    touch "$BASE/.stop"
+    NAVREC_BASE="$BASE" "$PY" "$DIR/navrec.py" cmd '{"op":"stop"}' >/dev/null 2>&1 || true
+    for _ in $(seq 1 20); do
+      NAVREC_BASE="$BASE" "$PY" "$DIR/navrec.py" health >/dev/null 2>&1 || break
+      sleep 0.3
+    done
+    if [[ -f "$BASE/supervisor.pid" ]]; then
+      kill "$(cat "$BASE/supervisor.pid")" 2>/dev/null || true
+      rm -f "$BASE/supervisor.pid"
+    fi
+    rm -f "$BASE/.stop"
+    nohup "$DIR/navrec" __watch "$SESSION" >> "$BASE/serve.log" 2>&1 &
+    echo $! > "$BASE/supervisor.pid"
+    for _ in $(seq 1 40); do
+      grep -q "enregistreur posé" "$BASE/serve.log" 2>/dev/null && break
+      sleep 0.5
+    done
+    health_line
+    ;;
+  stop)
+    SESSION="${2:-$(current_session)}"; check_name "$SESSION"; BASE="$SESSIONS/$SESSION"
+    touch "$BASE/.stop"
+    NAVREC_BASE="$BASE" "$PY" "$DIR/navrec.py" cmd '{"op":"stop"}' >/dev/null 2>&1 || true
+    for _ in $(seq 1 20); do
+      NAVREC_BASE="$BASE" "$PY" "$DIR/navrec.py" health >/dev/null 2>&1 || break
+      sleep 0.3
+    done
+    if [[ -f "$BASE/supervisor.pid" ]]; then
+      kill "$(cat "$BASE/supervisor.pid")" 2>/dev/null || true
+      rm -f "$BASE/supervisor.pid"
+    fi
+    rm -f "$BASE/.stop"
+    echo "[navrec] démon arrêté (Chrome laissé ouvert)"
+    ;;
+  close)
+    SESSION="${2:-$(current_session)}"; check_name "$SESSION"; BASE="$SESSIONS/$SESSION"
+    touch "$BASE/.stop"
+    # `op:quit` ferme Chrome par le protocole (le seul moyen fiable : Chrome
+    # ignore SIGTERM, et AppleScript emporterait les fenêtres personnelles).
+    NAVREC_BASE="$BASE" "$PY" "$DIR/navrec.py" cmd '{"op":"quit"}' >/dev/null 2>&1 || true
+    for _ in $(seq 1 24); do
+      [[ -z "$(chrome_pids)" ]] && break
+      sleep 0.5
+    done
+    if [[ -f "$BASE/supervisor.pid" ]]; then
+      kill "$(cat "$BASE/supervisor.pid")" 2>/dev/null || true
+      rm -f "$BASE/supervisor.pid"
+    fi
+    pids="$(chrome_pids)"
+    if [[ -n "$pids" ]]; then
+      kill $pids 2>/dev/null || true
+      sleep 3
+      pids="$(chrome_pids)"
+      if [[ -n "$pids" ]]; then
+        kill -9 $pids 2>/dev/null || true
+      fi
+    fi
+    rm -f "$BASE/.stop"
+    echo "[navrec] Chrome fermé (les autres instances ne sont pas touchées)"
+    ;;
+  *)
+    grep -E '^# ' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    ;;
+esac
