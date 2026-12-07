@@ -1,5 +1,7 @@
 # Recorder — démonstration supervisée
 
+> **Publication.** Développé en local avant publication (décembre 2026). Enregistreur autonome, aucune donnée ne sort de la machine.
+
 Enregistreur de navigation **local et autonome**. Il enregistre un parcours réel
 (clics, saisies, survols, fichiers, réseau, instantanés de page, captures) et sert
 de **source de vérité** pour écrire l'automatisation ensuite.
